@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	commandUtils "github.com/jfrog/jfrog-cli-core/v2/artifactory/commands/utils"
@@ -160,7 +161,7 @@ func TestVerifyConfigImportPluginNotInstalled(t *testing.T) {
 	defer testServer.Close()
 
 	transferConfigCmd := createTransferConfigCommand(t, &config.ServerDetails{Url: "dummy-url"}, serverDetails)
-	err := transferConfigCmd.verifyConfigImportPlugin()
+	err := transferConfigCmd.importer.verify()
 	assert.ErrorContains(t, err, "Response from Artifactory: 404 Not Found.")
 }
 
@@ -174,7 +175,7 @@ func TestVerifyConfigImportPluginForbidden(t *testing.T) {
 	defer testServer.Close()
 
 	transferConfigCmd := createTransferConfigCommand(t, &config.ServerDetails{Url: "dummy-url"}, serverDetails)
-	err := transferConfigCmd.verifyConfigImportPlugin()
+	err := transferConfigCmd.importer.verify()
 	assert.ErrorContains(t, err, "Response from Artifactory: 403 Forbidden.")
 }
 
@@ -299,4 +300,92 @@ func TestValidateAccessServerConnectionForbidden(t *testing.T) {
 	// Assert access token invalid error
 	err := transferConfigCmd.ValidateAccessServerConnection(serverDetails, accessManager)
 	assert.ErrorContains(t, err, "the 'test-server' instance Access Token is not valid. Please provide a valid access token by running the 'jf c edit test-server'")
+}
+
+// The response of Artifactory when it refuses to create a remote repository whose URL it blocks (RemoteReposConfigInterceptor
+// throws IllegalArgumentException, which IllegalArgumentExceptionMapper returns as 400 with an ErrorResponse)
+const blockedRemoteUrlResponse = "{\n  \"errors\" : [ {\n    \"status\" : 400,\n    \"message\" : \"Found a remote repository(ies) containing blacklisted URLs\"\n  } ]\n}"
+
+// Creates a mock target Artifactory that refuses to create the remote repositories blocked-remote (blocked URL) and failing-remote
+// (another error), and records the created repositories
+func newPhase5Target(t *testing.T) (*TransferConfigCommand, *[]string) {
+	var created []string
+	var mu sync.Mutex
+	testServer, serverDetails, _ := commonTests.CreateRtRestsMockServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			assert.Fail(t, "Unexpected request: "+r.Method+" "+r.RequestURI)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if r.RequestURI == "/api/repositories/blocked-remote" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, err := w.Write([]byte(blockedRemoteUrlResponse))
+			assert.NoError(t, err)
+			return
+		}
+		if r.RequestURI == "/api/repositories/failing-remote" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, err := w.Write([]byte(`{"errors":[{"status":400,"message":"invalid repository"}]}`))
+			assert.NoError(t, err)
+			return
+		}
+		mu.Lock()
+		created = append(created, r.RequestURI)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	t.Cleanup(testServer.Close)
+	return createTransferConfigCommand(t, serverDetails, serverDetails), &created
+}
+
+// F6: a remote repository that the target refuses for its URL is skipped, and the others are created. The command still fails:
+// a transfer that skipped repositories is not reported as successful.
+func TestTransferRepositoriesWithSkippedRemoteFails(t *testing.T) {
+	cmd, created := newPhase5Target(t)
+	cmd.FederatedMembersRemoved = true
+	logs := redirectLogs(t)
+
+	err := cmd.transferRepositoriesAndConclude(map[utils.RepoType][]services.RepositoryDetails{
+		utils.Remote: {{Key: "blocked-remote"}, {Key: "ok-remote"}},
+	}, []interface{}{
+		map[string]interface{}{"key": "blocked-remote", "rclass": "remote", "url": "http://10.0.0.1/"},
+		map[string]interface{}{"key": "ok-remote", "rclass": "remote", "url": "https://example.invalid/"},
+	})
+
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "blocked-remote")
+		assert.Contains(t, err.Error(), "--exclude-repos")
+	}
+	assert.Equal(t, []string{"/api/repositories/ok-remote"}, *created, "the transfer continues after a skipped repository")
+	assert.NotContains(t, logs.String(), "Config transfer completed successfully!")
+	// The other repositories were transferred, and the user is expected to continue: the reminders are still printed
+	assert.Contains(t, logs.String(), "Please make sure to disable configuration transfer in MyJFrog before running the 'jf transfer-files' command.")
+	assert.Contains(t, logs.String(), "Your Federated repositories have been transferred to your target instance")
+}
+
+// A phase 5 failure with no skipped repository keeps stopping the command without the reminders, as before
+func TestTransferRepositoriesHardFailureHasNoReminders(t *testing.T) {
+	cmd, _ := newPhase5Target(t)
+	logs := redirectLogs(t)
+
+	err := cmd.transferRepositoriesAndConclude(map[utils.RepoType][]services.RepositoryDetails{
+		utils.Remote: {{Key: "failing-remote"}},
+	}, []interface{}{map[string]interface{}{"key": "failing-remote", "rclass": "remote", "url": "https://example.invalid/"}})
+
+	assert.Error(t, err)
+	assert.NotContains(t, logs.String(), "Config transfer completed successfully!")
+	assert.NotContains(t, logs.String(), "disable configuration transfer in MyJFrog")
+}
+
+func TestTransferRepositoriesWithoutSkippedRemoteSucceeds(t *testing.T) {
+	cmd, created := newPhase5Target(t)
+	logs := redirectLogs(t)
+
+	err := cmd.transferRepositoriesAndConclude(map[utils.RepoType][]services.RepositoryDetails{
+		utils.Remote: {{Key: "ok-remote"}},
+	}, []interface{}{map[string]interface{}{"key": "ok-remote", "rclass": "remote", "url": "https://example.invalid/"}})
+
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"/api/repositories/ok-remote"}, *created)
+	assert.Contains(t, logs.String(), "Config transfer completed successfully!")
 }
