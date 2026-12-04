@@ -45,11 +45,15 @@ type TransferConfigCommand struct {
 	sourceWorkingDir string
 	targetWorkingDir string
 	importer         configImporter
+	method           ConfigTransferMethod
+	// Set by resolveImporter: whether the auto method chose the plugin, and the target version it was chosen by
+	pluginChosenByAuto       bool
+	targetArtifactoryVersion string
 }
 
 func NewTransferConfigCommand(sourceServer, targetServer *config.ServerDetails) *TransferConfigCommand {
-	tcc := &TransferConfigCommand{TransferConfigBase: *commandsUtils.NewTransferConfigBase(sourceServer, targetServer)}
-	// The config-import plugin is currently the only supported way to import the config to the target server
+	tcc := &TransferConfigCommand{TransferConfigBase: *commandsUtils.NewTransferConfigBase(sourceServer, targetServer), method: ConfigTransferMethodAuto}
+	// The importer is chosen by validateMinVersion, once the target Artifactory version is known. The plugin importer is the default.
 	tcc.importer = newPluginImporter(tcc)
 	return tcc
 }
@@ -75,6 +79,12 @@ func (tcc *TransferConfigCommand) SetVerbose(verbose bool) *TransferConfigComman
 
 func (tcc *TransferConfigCommand) SetPreChecks(preChecks bool) *TransferConfigCommand {
 	tcc.preChecks = preChecks
+	return tcc
+}
+
+// SetConfigTransferMethod sets the way the config is imported to the target. The default is ConfigTransferMethodAuto.
+func (tcc *TransferConfigCommand) SetConfigTransferMethod(method ConfigTransferMethod) *TransferConfigCommand {
+	tcc.method = method
 	return tcc
 }
 
@@ -153,17 +163,34 @@ func (tcc *TransferConfigCommand) Run() (err error) {
 		return
 	}
 
+	err = tcc.transferRepositoriesAndConclude(selectedRepos, remoteRepos)
+	return
+}
+
+// Phase 5: create the repositories on the target. The transfer is reported successful only if every repository was created.
+func (tcc *TransferConfigCommand) transferRepositoriesAndConclude(selectedRepos map[utils.RepoType][]services.RepositoryDetails, remoteRepos []interface{}) error {
 	tcc.LogTitle("Phase 5/5 - Import repositories to the target Artifactory")
-	if err = tcc.TransferRepositoriesToTarget(selectedRepos, remoteRepos); err != nil {
-		return
+	if err := tcc.TransferRepositoriesToTarget(selectedRepos, remoteRepos); err != nil {
+		var skippedErr *commandsUtils.SkippedRepositoriesError
+		if errors.As(err, &skippedErr) {
+			// Phase 4 imported the config, and some repositories were skipped: the user may go on with transfer-files after handling them.
+			// When a later error stopped phase 5 as well, the error also includes it, and some other repositories may be missing too.
+			log.Output()
+			tcc.logPostTransferReminders()
+		}
+		return err
 	}
 
 	// If config transfer passed successfully, add conclusion message
 	log.Output()
 	log.Info("Config transfer completed successfully!")
+	tcc.logPostTransferReminders()
+	return nil
+}
+
+func (tcc *TransferConfigCommand) logPostTransferReminders() {
 	tcc.LogIfFederatedMemberRemoved()
 	log.Info("☝️  Please make sure to disable configuration transfer in MyJFrog before running the 'jf transfer-files' command.")
-	return
 }
 
 // Create the directory containing the Artifactory export content
@@ -248,7 +275,7 @@ func (tcc *TransferConfigCommand) printWarnings() (err error) {
 func (tcc *TransferConfigCommand) validateTargetServer() error {
 	// Verify the target server is ready for the import (plugin: the config-import plugin is installed and the user is admin)
 	if err := tcc.importer.verify(); err != nil {
-		return err
+		return tcc.hintNativeMethod(err)
 	}
 
 	if tcc.force {
@@ -269,12 +296,20 @@ func (tcc *TransferConfigCommand) validateTargetServer() error {
 // Creates the Pre-checks runner for the config import command
 func (tcc *TransferConfigCommand) NewPreChecksRunner(selectedRepos map[utils.RepoType][]services.RepositoryDetails, remoteRepositories []interface{}) (runner *precheckrunner.PreCheckRunner) {
 	runner = precheckrunner.NewPreChecksRunner()
-
-	// Add pre-checks here
-	runner.AddCheck(precheckrunner.NewRepositoryNamingCheck(selectedRepos))
-	runner.AddCheck(precheckrunner.NewRemoteRepositoryCheck(&tcc.TargetArtifactoryManager, remoteRepositories))
-
+	for _, check := range tcc.buildPreChecks(selectedRepos, remoteRepositories) {
+		runner.AddCheck(check)
+	}
 	return
+}
+
+// buildPreChecks returns the pre-checks of the config transfer, in their execution order
+func (tcc *TransferConfigCommand) buildPreChecks(selectedRepos map[utils.RepoType][]services.RepositoryDetails, remoteRepositories []interface{}) []precheckrunner.PreCheck {
+	checks := []precheckrunner.PreCheck{precheckrunner.NewRepositoryNamingCheck(selectedRepos)}
+	// The remote repositories check runs through the same API as the import: the native config transfer API, or the config-import plugin
+	if tcc.usesNativeImporter() {
+		return append(checks, precheckrunner.NewNativeRemoteRepositoryCheck(&tcc.TargetArtifactoryManager, remoteRepositories))
+	}
+	return append(checks, precheckrunner.NewRemoteRepositoryCheck(&tcc.TargetArtifactoryManager, remoteRepositories))
 }
 
 func (tcc *TransferConfigCommand) getEncryptedItems(selectedSourceRepos map[utils.RepoType][]services.RepositoryDetails) (configXml string, remoteRepositories []interface{}, err error) {
@@ -352,21 +387,31 @@ func (tcc *TransferConfigCommand) importToTargetArtifactory(buffer *bytes.Buffer
 	}
 
 	// Wait for config import completion
-	return tcc.waitForImportCompletion(tcc.importer.pollingAction(importRef))
+	return tcc.waitForImportCompletion(importRef, tcc.importer.pollingAction(importRef))
 }
 
-func (tcc *TransferConfigCommand) waitForImportCompletion(pollingAction httputils.PollingAction) error {
+func (tcc *TransferConfigCommand) waitForImportCompletion(importRef string, pollingAction httputils.PollingAction) error {
 	artifactoryUrl := clientutils.AddTrailingSlashIfNeeded(tcc.TargetServerDetails.GetArtifactoryUrl())
 
+	// The polling timed out if the last action did not stop it. The type of the error cannot tell: an action may stop
+	// with the HTTP client's own retry timeout error, when a status request keeps failing.
+	pollingStopped := false
 	pollingExecutor := &httputils.PollingExecutor{
-		Timeout:         importPollingTimeout,
+		Timeout:         tcc.importer.pollingTimeout(),
 		PollingInterval: importPollingInterval,
 		MsgPrefix:       "Waiting for config import completion in Artifactory server at " + artifactoryUrl,
-		PollingAction:   pollingAction,
+		PollingAction: func() (shouldStop bool, responseBody []byte, err error) {
+			shouldStop, responseBody, err = pollingAction()
+			pollingStopped = shouldStop
+			return
+		},
 	}
 
 	body, err := pollingExecutor.Execute()
 	if err != nil {
+		if !pollingStopped {
+			return tcc.importer.pollingTimeoutError(importRef, err)
+		}
 		return err
 	}
 	log.Info(fmt.Sprintf("Logs from Artifactory:\n%s", body))
@@ -431,7 +476,7 @@ func (tcc *TransferConfigCommand) updateServerDetails() error {
 	return nil
 }
 
-// Make sure that the source Artifactory version is sufficient.
+// Make sure that the source Artifactory version is sufficient, and choose the config importer according to the target Artifactory version.
 // Returns the source Artifactory version.
 func (tcc *TransferConfigCommand) validateMinVersion() (sourceArtifactoryVersion string, err error) {
 	log.Info("Verifying minimum version of the source server...")
@@ -454,8 +499,11 @@ func (tcc *TransferConfigCommand) validateMinVersion() (sourceArtifactoryVersion
 	// Validate that the target Artifactory server version is >= than the source Artifactory server version
 	if !version.NewVersion(targetArtifactoryVersion).AtLeast(sourceArtifactoryVersion) {
 		err = errorutils.CheckErrorf("The source Artifactory version (%s) can't be higher than the target Artifactory version (%s).", sourceArtifactoryVersion, targetArtifactoryVersion)
+		return
 	}
 
+	// Choose the config importer by the target version, which was just fetched. This must be done before validateTargetServer verifies the target.
+	err = tcc.resolveImporter(targetArtifactoryVersion)
 	return
 }
 
