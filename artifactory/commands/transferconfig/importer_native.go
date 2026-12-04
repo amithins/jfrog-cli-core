@@ -226,7 +226,11 @@ func (n *nativeImporter) start(zip *bytes.Buffer) (importRef string, err error) 
 			}
 			if resp.StatusCode != http.StatusAccepted {
 				// Only server errors are retried. Others, such as 403 (not an admin) and 423 (an import is already running), are final.
-				return resp.StatusCode >= http.StatusInternalServerError, errorutils.CheckResponseStatusWithBody(resp, body, http.StatusAccepted)
+				err = errorutils.CheckResponseStatusWithBody(resp, body, http.StatusAccepted)
+				if resp.StatusCode == http.StatusForbidden {
+					err = commandsUtils.AddNativeConfigTransferForbiddenHint(err)
+				}
+				return resp.StatusCode >= http.StatusInternalServerError, err
 			}
 			log.Debug("Artifactory response:", resp.Status)
 
