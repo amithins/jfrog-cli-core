@@ -163,17 +163,34 @@ func (tcc *TransferConfigCommand) Run() (err error) {
 		return
 	}
 
+	err = tcc.transferRepositoriesAndConclude(selectedRepos, remoteRepos)
+	return
+}
+
+// Phase 5: create the repositories on the target. The transfer is reported successful only if every repository was created.
+func (tcc *TransferConfigCommand) transferRepositoriesAndConclude(selectedRepos map[utils.RepoType][]services.RepositoryDetails, remoteRepos []interface{}) error {
 	tcc.LogTitle("Phase 5/5 - Import repositories to the target Artifactory")
-	if err = tcc.TransferRepositoriesToTarget(selectedRepos, remoteRepos); err != nil {
-		return
+	if err := tcc.TransferRepositoriesToTarget(selectedRepos, remoteRepos); err != nil {
+		var skippedErr *commandsUtils.SkippedRepositoriesError
+		if errors.As(err, &skippedErr) {
+			// Phase 4 imported the config, and some repositories were skipped: the user may go on with transfer-files after handling them.
+			// When a later error stopped phase 5 as well, the error also includes it, and some other repositories may be missing too.
+			log.Output()
+			tcc.logPostTransferReminders()
+		}
+		return err
 	}
 
 	// If config transfer passed successfully, add conclusion message
 	log.Output()
 	log.Info("Config transfer completed successfully!")
+	tcc.logPostTransferReminders()
+	return nil
+}
+
+func (tcc *TransferConfigCommand) logPostTransferReminders() {
 	tcc.LogIfFederatedMemberRemoved()
 	log.Info("☝️  Please make sure to disable configuration transfer in MyJFrog before running the 'jf transfer-files' command.")
-	return
 }
 
 // Create the directory containing the Artifactory export content
@@ -288,10 +305,9 @@ func (tcc *TransferConfigCommand) NewPreChecksRunner(selectedRepos map[utils.Rep
 // buildPreChecks returns the pre-checks of the config transfer, in their execution order
 func (tcc *TransferConfigCommand) buildPreChecks(selectedRepos map[utils.RepoType][]services.RepositoryDetails, remoteRepositories []interface{}) []precheckrunner.PreCheck {
 	checks := []precheckrunner.PreCheck{precheckrunner.NewRepositoryNamingCheck(selectedRepos)}
+	// The remote repositories check runs through the same API as the import: the native config transfer API, or the config-import plugin
 	if tcc.usesNativeImporter() {
-		// The remote repositories check runs through the config-import plugin, which the native method does not require to be installed
-		log.Warn("The remote repositories URL connectivity pre-check is skipped, since it is not supported by the native config transfer method yet.")
-		return checks
+		return append(checks, precheckrunner.NewNativeRemoteRepositoryCheck(&tcc.TargetArtifactoryManager, remoteRepositories))
 	}
 	return append(checks, precheckrunner.NewRemoteRepositoryCheck(&tcc.TargetArtifactoryManager, remoteRepositories))
 }

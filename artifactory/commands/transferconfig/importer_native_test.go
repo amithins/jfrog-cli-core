@@ -1061,3 +1061,42 @@ func TestNativeImporterStartTimeoutGrowsWithZipSize(t *testing.T) {
 	importer.startBaseTimeout = time.Millisecond
 	assert.Equal(t, time.Millisecond, importer.startTimeout(0))
 }
+
+// The native API answers 403 with no body (the reason phrase only, which HTTP/2 drops) when the target is not SaaS, config transfer
+// is disabled, the token lacks the required scope, or the user is not an admin. The error says what the native API needs, and
+// points to the plugin method. There is no automatic fallback to the plugin.
+func TestNativeImporterStartForbiddenHintsTheRequirements(t *testing.T) {
+	importer, cmd, mock := newNativeImporterWithMock(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		respondNative(w, http.StatusForbidden, "")
+	})
+	cmd.importer = importer
+
+	err := cmd.importToTargetArtifactory(bytes.NewBufferString("zip"))
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "403", "the server response is kept")
+		assert.Contains(t, err.Error(), "JFrog SaaS")
+		assert.Contains(t, err.Error(), "MyJFrog")
+		assert.Contains(t, err.Error(), "admin")
+		assert.Contains(t, err.Error(), "system:config-transfer:x")
+		assert.Contains(t, err.Error(), "system import")
+		assert.Contains(t, err.Error(), "--config-transfer-method=plugin")
+	}
+	requests := mock.recorded()
+	if assert.Len(t, requests, 1, "not retried, not polled, and no fallback to the plugin") {
+		assert.Equal(t, nativeImportPath, requests[0].uri)
+	}
+}
+
+func TestNativeImporterStartOtherFailuresHaveNoForbiddenHint(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusUnauthorized, http.StatusNotFound, http.StatusLocked} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			importer, _, _ := newNativeImporterWithMock(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+				respondNative(w, status, "")
+			})
+			_, err := importer.start(bytes.NewBufferString("zip"))
+			if assert.Error(t, err) {
+				assert.NotContains(t, err.Error(), "--config-transfer-method=plugin")
+			}
+		})
+	}
+}
