@@ -3,8 +3,10 @@ package transferconfig
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/jfrog/jfrog-cli-core/v2/utils/config"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/coreutils"
 	"github.com/jfrog/jfrog-client-go/artifactory/services"
+	"github.com/jfrog/jfrog-client-go/http/httpclient"
 	clientutils "github.com/jfrog/jfrog-client-go/utils"
 	"github.com/jfrog/jfrog-client-go/utils/errorutils"
 	"github.com/jfrog/jfrog-client-go/utils/io/fileutils"
@@ -34,6 +37,15 @@ const (
 	importPollingInterval               = 10 * time.Second
 	interruptedByUserErr                = "Config transfer was cancelled"
 	minTransferConfigArtifactoryVersion = "6.23.21"
+)
+
+// After the import, the target may reject the source credentials with 401 for a while: the import replaces the keys that
+// the tokens are verified with, and the target Access may take a few minutes to apply them on all its nodes.
+// The ping after the import, and the native import status polling after the credentials switch, wait for that.
+// Variables and not constants, so that tests do not have to wait.
+var (
+	sourceCredentialsAcceptanceTimeout = 3 * time.Minute
+	sourceCredentialsRetryInterval     = 10 * time.Second
 )
 
 type TransferConfigCommand struct {
@@ -430,16 +442,19 @@ func (tcc *TransferConfigCommand) switchTargetToSourceCredentials() (*httputils.
 	newServerDetails.SetPassword(tcc.SourceServerDetails.GetPassword())
 	newServerDetails.SetAccessToken(tcc.SourceServerDetails.GetAccessToken())
 
-	var err error
-	tcc.TargetArtifactoryManager, err = utils.CreateServiceManager(newServerDetails, -1, 0, false)
-	if err != nil {
-		return nil, err
-	}
-	tcc.TargetAccessManager, err = utils.CreateAccessServiceManager(newServerDetails, false)
-	if err != nil {
+	if err := tcc.createTargetServiceManagers(newServerDetails, false); err != nil {
 		return nil, err
 	}
 	return commandsUtils.CreateArtifactoryClientDetails(tcc.TargetArtifactoryManager)
+}
+
+// Replaces the target Artifactory and Access service managers with ones that use the given server details
+func (tcc *TransferConfigCommand) createTargetServiceManagers(serverDetails *config.ServerDetails, dryRun bool) (err error) {
+	if tcc.TargetArtifactoryManager, err = utils.CreateServiceManager(serverDetails, -1, 0, dryRun); err != nil {
+		return
+	}
+	tcc.TargetAccessManager, err = utils.CreateAccessServiceManager(serverDetails, false)
+	return
 }
 
 func (tcc *TransferConfigCommand) updateServerDetails() error {
@@ -459,8 +474,7 @@ func (tcc *TransferConfigCommand) updateServerDetails() error {
 	newTargetServerDetails.ClientCertKeyPath = tcc.SourceServerDetails.ClientCertKeyPath
 
 	// Ping to validate the transfer ended successfully
-	pingCmd := generic.NewPingCommand().SetServerDetails(newTargetServerDetails)
-	err := pingCmd.Run()
+	err := pingWithSourceCredentials(newTargetServerDetails, usesAccessToken(tcc.SourceServerDetails))
 	if err != nil {
 		return err
 	}
@@ -473,7 +487,95 @@ func (tcc *TransferConfigCommand) updateServerDetails() error {
 		return err
 	}
 	tcc.TargetServerDetails = newTargetServerDetails
-	return nil
+	// The next phases use the credentials that the ping has just verified, and not the target ones, which the import replaced
+	return tcc.createTargetServiceManagers(newTargetServerDetails, tcc.dryRun)
+}
+
+// Pings the target with the source credentials, after the import. With an access token, a 401 may only mean that the target
+// does not accept it yet (see sourceCredentialsAcceptanceTimeout): the ping is then retried until the timeout. With a username
+// and password, each 401 counts as a failed login on the target and may lock the user, so the ping is not retried.
+// Any other error fails at once.
+func pingWithSourceCredentials(serverDetails *config.ServerDetails, retryUnauthorized bool) error {
+	maxRetries := 0
+	if retryUnauthorized && sourceCredentialsRetryInterval > 0 {
+		maxRetries = int(sourceCredentialsAcceptanceTimeout / sourceCredentialsRetryInterval)
+	}
+	retries := 0
+	retryExecutor := clientutils.RetryExecutor{
+		MaxRetries:               maxRetries,
+		RetriesIntervalMilliSecs: int(sourceCredentialsRetryInterval.Milliseconds()),
+		ExecutionHandler: func() (shouldRetry bool, err error) {
+			err = generic.NewPingCommand().SetServerDetails(serverDetails).Run()
+			var responseErr *errorutils.HttpResponseError
+			if !retryUnauthorized || !errors.As(err, &responseErr) || responseErr.StatusCode != http.StatusUnauthorized {
+				return false, err
+			}
+			if retries == maxRetries {
+				return false, sourceCredentialsRejectedError(err, serverDetails.ServerId)
+			}
+			retries++
+			log.Warn(fmt.Sprintf("%s Will try again in %d seconds.", sourceCredentialsNotAcceptedYetMessage(responseErr.Status, responseErr.Body),
+				int(sourceCredentialsRetryInterval.Seconds())))
+			return true, nil
+		},
+	}
+	return retryExecutor.Execute()
+}
+
+// Returns true if the requests with the given server details are authenticated with an access token (Bearer). Unlike a
+// username and password (Basic), a rejected access token is not counted as a failed login on the server.
+// An API key given as an access token is sent as a password, as the HTTP client does.
+func usesAccessToken(serverDetails *config.ServerDetails) bool {
+	return serverDetails.AccessToken != "" && !httpclient.IsApiKey(serverDetails.AccessToken)
+}
+
+// The warning logged when the target rejects the source access token with 401, which the command waits for.
+// It shows the server response, so that a permanent cause (an expired token, for example) can be told from the lag.
+func sourceCredentialsNotAcceptedYetMessage(status string, body []byte) string {
+	return fmt.Sprintf("The target Artifactory does not accept the source Artifactory credentials yet (server response: %s), "+
+		"probably because the imported keys are still being applied.", responseSummary(status, body))
+}
+
+// The maximum length of a server response body in a log line
+const maxLoggedResponseBodyLength = 256
+
+// Returns the status and the message of a server response, in one line: the messages of an Artifactory error body
+// ({"errors":[{"message":...}]}), or else the body itself, shortened
+func responseSummary(status string, body []byte) string {
+	var errorsBody struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	var messages []string
+	if json.Unmarshal(body, &errorsBody) == nil {
+		for _, responseError := range errorsBody.Errors {
+			if responseError.Message != "" {
+				messages = append(messages, responseError.Message)
+			}
+		}
+	}
+	message := strings.Join(messages, "; ")
+	if message == "" {
+		message = strings.Join(strings.Fields(string(body)), " ")
+		if len(message) > maxLoggedResponseBodyLength {
+			message = message[:maxLoggedResponseBodyLength] + "..."
+		}
+	}
+	if message == "" {
+		return status
+	}
+	return status + " - " + message
+}
+
+// Returns the error of a target that still rejects the source credentials after the import, when the wait for them is over.
+// It keeps the server response, and tells what was done and how to continue. The CLI configuration of the target server was
+// not updated, so it must be set to the source credentials before the command is run again.
+func sourceCredentialsRejectedError(responseErr error, targetServerId string) error {
+	return errorutils.CheckError(fmt.Errorf("%w\nThe config was imported to the target Artifactory, but the target does not accept the source "+
+		"Artifactory credentials yet, so the repositories were not transferred. Once the source credentials work on the target, "+
+		"set them for the target server in the JFrog CLI configuration ('jf config edit %s') and run the command again with --force",
+		responseErr, targetServerId))
 }
 
 // Make sure that the source Artifactory version is sufficient, and choose the config importer according to the target Artifactory version.

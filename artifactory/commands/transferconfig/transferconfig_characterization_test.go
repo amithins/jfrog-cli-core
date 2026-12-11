@@ -37,7 +37,9 @@ type recordedRequest struct {
 	uri    string
 	user   string
 	pass   string
-	body   string
+	// The access token, when the request is authenticated with one (Bearer)
+	token string
+	body  string
 }
 
 func (r recordedRequest) String() string {
@@ -56,9 +58,13 @@ func (rec *requestRecorder) record(r *http.Request) {
 		body = []byte("<read error: " + err.Error() + ">")
 	}
 	user, pass, _ := r.BasicAuth()
+	token, isBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !isBearer {
+		token = ""
+	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	rec.requests = append(rec.requests, recordedRequest{method: r.Method, uri: r.RequestURI, user: user, pass: pass, body: string(body)})
+	rec.requests = append(rec.requests, recordedRequest{method: r.Method, uri: r.RequestURI, user: user, pass: pass, token: token, body: string(body)})
 }
 
 func (rec *requestRecorder) all() []recordedRequest {

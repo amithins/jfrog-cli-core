@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +29,8 @@ type nativeRecordedRequest struct {
 	body        string
 	contentType string
 	user        string
+	// The access token, when the request is authenticated with one (Bearer)
+	token string
 }
 
 // nativeMock is a mock target server that records the requests and answers them using a per-request responder
@@ -49,9 +52,13 @@ func newNativeImporterWithMock(t *testing.T, responder func(index int, w http.Re
 		body, err := io.ReadAll(r.Body)
 		assert.NoError(t, err)
 		user, _, _ := r.BasicAuth()
+		token, isBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !isBearer {
+			token = ""
+		}
 		mock.mu.Lock()
 		index := len(mock.requests)
-		mock.requests = append(mock.requests, nativeRecordedRequest{method: r.Method, uri: r.RequestURI, body: string(body), contentType: r.Header.Get("Content-Type"), user: user})
+		mock.requests = append(mock.requests, nativeRecordedRequest{method: r.Method, uri: r.RequestURI, body: string(body), contentType: r.Header.Get("Content-Type"), user: user, token: token})
 		mock.mu.Unlock()
 		responder(index, w, r)
 	})
@@ -611,14 +618,86 @@ func TestNativeImporterPollingSwitchesCredentialsOnce(t *testing.T) {
 	}
 }
 
-// A second 401/403, after the switch, means that the source credentials are not accepted either: stop instead of polling forever
+// A 401 after the switch, once sourceCredentialsAcceptanceTimeout has passed since the switch, means that the source
+// access token is not accepted either: stop instead of polling forever
 func TestNativeImporterPollingSecondUnauthorizedFails(t *testing.T) {
-	importer, _, mock := newNativeImporterWithMock(t, func(index int, w http.ResponseWriter, _ *http.Request) {
+	importer, cmd, mock := newNativeImporterWithMock(t, func(index int, w http.ResponseWriter, _ *http.Request) {
 		if index == 0 {
 			respondNative(w, http.StatusAccepted, `{"id":"i1"}`)
 			return
 		}
 		respondNative(w, http.StatusUnauthorized, "nope")
+	})
+	useSourceAccessToken(cmd.SourceServerDetails)
+	action := startNativeImporter(t, importer, "i1")
+
+	stop, _, err := action()
+	assert.NoError(t, err)
+	assert.False(t, stop)
+	// The window is measured from the switch: move the switch back, so that the window has just passed
+	importer.credentialsSwitchedAt = time.Now().Add(-sourceCredentialsAcceptanceTimeout)
+
+	stop, body, err := action()
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "401")
+	}
+	assert.True(t, stop)
+	assert.Nil(t, body)
+	assert.Len(t, mock.recorded(), 3)
+}
+
+// After the import, the target may reject the source access token (401) for a while. Within sourceCredentialsAcceptanceTimeout
+// from the switch, a 401 is logged with the server response and the polling continues.
+func TestNativeImporterPollingUnauthorizedAfterSwitchWithinWindowContinues(t *testing.T) {
+	logs := redirectLogs(t)
+	importer, cmd, mock := newNativeImporterWithMock(t, func(index int, w http.ResponseWriter, _ *http.Request) {
+		switch index {
+		case 0:
+			respondNative(w, http.StatusAccepted, `{"id":"i1"}`)
+		case 1:
+			respondNative(w, http.StatusUnauthorized, "user replaced")
+		case 2, 3:
+			respondNative(w, http.StatusUnauthorized, tokenNotVerifiedResponse)
+		case 4:
+			respondNative(w, http.StatusAccepted, "")
+		default:
+			respondNative(w, http.StatusOK, "done")
+		}
+	})
+	useSourceAccessToken(cmd.SourceServerDetails)
+	action := startNativeImporter(t, importer, "i1")
+
+	for i := 0; i < 4; i++ {
+		stop, body, err := action()
+		assert.NoError(t, err, "poll %d", i)
+		assert.False(t, stop, "poll %d", i)
+		assert.Nil(t, body)
+	}
+	stop, body, err := action()
+	assert.NoError(t, err)
+	assert.True(t, stop)
+	assert.Equal(t, "done", string(body))
+
+	assert.Equal(t, 2, strings.Count(logs.String(), sourceCredentialsNotAcceptedLog), "a warning is logged for each 401 after the switch")
+	assert.Equal(t, 2, strings.Count(logs.String(), "401 Unauthorized - Token failed verification: signature"), "the warning shows the server response")
+	assert.Equal(t, characterizationSourceToken, cmd.TargetServerDetails.GetAccessToken(), "the credentials are switched once, and kept")
+	var credentials []string
+	for _, request := range mock.recorded() {
+		credentials = append(credentials, request.user+request.token)
+	}
+	assert.Equal(t, []string{"target-user", "target-user", characterizationSourceToken, characterizationSourceToken, characterizationSourceToken, characterizationSourceToken}, credentials)
+}
+
+// With a username and password (Basic), every 401 counts as a failed login on the target and may lock the user.
+// A 401 after the switch therefore stops the polling at once, as before, also within the window.
+func TestNativeImporterPollingBasicAuthSecondUnauthorizedFails(t *testing.T) {
+	logs := redirectLogs(t)
+	importer, _, mock := newNativeImporterWithMock(t, func(index int, w http.ResponseWriter, _ *http.Request) {
+		if index == 0 {
+			respondNative(w, http.StatusAccepted, `{"id":"i1"}`)
+			return
+		}
+		respondNative(w, http.StatusUnauthorized, "Bad credentials")
 	})
 	action := startNativeImporter(t, importer, "i1")
 
@@ -629,6 +708,78 @@ func TestNativeImporterPollingSecondUnauthorizedFails(t *testing.T) {
 	stop, body, err := action()
 	if assert.Error(t, err) {
 		assert.Contains(t, err.Error(), "401")
+	}
+	assert.True(t, stop)
+	assert.Nil(t, body)
+	assert.Len(t, mock.recorded(), 3)
+	assert.NotContains(t, logs.String(), sourceCredentialsNotAcceptedLog)
+}
+
+// The window starts at the switch, and not when the import started: an import that ran longer than the window still
+// gets the whole window after the switch, and the window still ends.
+func TestNativeImporterPollingWindowStartsAtTheSwitch(t *testing.T) {
+	const window = 500 * time.Millisecond
+	setSourceCredentialsWait(t, window, time.Millisecond)
+	importer, cmd, _ := newNativeImporterWithMock(t, func(index int, w http.ResponseWriter, _ *http.Request) {
+		switch index {
+		case 0:
+			respondNative(w, http.StatusAccepted, `{"id":"i1"}`)
+		case 1:
+			respondNative(w, http.StatusAccepted, "")
+		default:
+			respondNative(w, http.StatusUnauthorized, tokenNotVerifiedResponse)
+		}
+	})
+	useSourceAccessToken(cmd.SourceServerDetails)
+	started := time.Now()
+	action := startNativeImporter(t, importer, "i1")
+
+	// The import runs longer than the window, before the target credentials are rejected
+	stop, _, err := action()
+	assert.NoError(t, err)
+	assert.False(t, stop)
+	time.Sleep(window + 100*time.Millisecond)
+
+	stop, _, err = action()
+	assert.NoError(t, err)
+	assert.False(t, stop)
+	assert.True(t, importer.credentialsSwitched)
+	assert.True(t, importer.credentialsSwitchedAt.After(started.Add(window)), "the window is anchored at the switch")
+
+	stop, _, err = action()
+	assert.NoError(t, err, "a 401 right after the switch is within the window")
+	assert.False(t, stop)
+
+	time.Sleep(window + 100*time.Millisecond)
+	stop, _, err = action()
+	assert.Error(t, err, "a 401 after the window stops the polling")
+	assert.True(t, stop)
+}
+
+// Only 401 is waited for after the switch: a 403 still stops the polling at once, within the window too
+func TestNativeImporterPollingForbiddenAfterSwitchFails(t *testing.T) {
+	importer, cmd, mock := newNativeImporterWithMock(t, func(index int, w http.ResponseWriter, _ *http.Request) {
+		switch index {
+		case 0:
+			respondNative(w, http.StatusAccepted, `{"id":"i1"}`)
+		case 1:
+			respondNative(w, http.StatusUnauthorized, "user replaced")
+		default:
+			respondNative(w, http.StatusForbidden, "not an admin")
+		}
+	})
+	useSourceAccessToken(cmd.SourceServerDetails)
+	action := startNativeImporter(t, importer, "i1")
+
+	stop, _, err := action()
+	assert.NoError(t, err)
+	assert.False(t, stop)
+	assert.True(t, importer.credentialsSwitched)
+
+	stop, body, err := action()
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "403")
+		assert.Contains(t, err.Error(), "not an admin")
 	}
 	assert.True(t, stop)
 	assert.Nil(t, body)

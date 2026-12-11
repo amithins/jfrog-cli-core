@@ -49,6 +49,8 @@ type nativeImporter struct {
 	// The target user is replaced by the import, so the polling may be rejected with 401/403.
 	// The credentials are then switched to the source ones, once.
 	credentialsSwitched bool
+	// When the credentials were switched. A 401 within sourceCredentialsAcceptanceTimeout from then does not stop the polling.
+	credentialsSwitchedAt time.Time
 	// The client details created by start(), which the polling action continues with.
 	rtDetails *httputils.HttpClientDetails
 	// The interval between the retries of start(). A field and not the constant itself, so that tests do not have to wait.
@@ -291,6 +293,13 @@ func (n *nativeImporter) pollingAction(importRef string) httputils.PollingAction
 			// The user used for the target Artifactory server does not exist anymore. This is perfectly normal,
 			// because the import replaced the users. We can now use the credentials of the source Artifactory server, once.
 			if n.credentialsSwitched {
+				// The target may not accept the source access token yet (401), for a while after the import: keep polling until then.
+				// Not with a username and password, whose every 401 counts as a failed login and may lock the user.
+				if resp.StatusCode == http.StatusUnauthorized && usesAccessToken(n.tcc.SourceServerDetails) &&
+					time.Since(n.credentialsSwitchedAt) < sourceCredentialsAcceptanceTimeout {
+					log.Warn("[Config import] " + sourceCredentialsNotAcceptedYetMessage(resp.Status, body) + " Will try again.")
+					return false, nil, nil
+				}
 				return true, nil, errorutils.CheckResponseStatusWithBody(resp, body, http.StatusOK)
 			}
 			log.Info(fmt.Sprintf("[Config import] The target Artifactory rejected the target credentials (%s), as expected after the import replaced its users. "+
@@ -299,6 +308,7 @@ func (n *nativeImporter) pollingAction(importRef string) httputils.PollingAction
 				return true, nil, err
 			}
 			n.credentialsSwitched = true
+			n.credentialsSwitchedAt = time.Now()
 			return false, nil, nil
 		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 			// The target, or a gateway in front of it, is temporarily unavailable. Keep polling, as for a transport error.
